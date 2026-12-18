@@ -97,10 +97,10 @@ const LEVELS = [
       '#...#..CC..#..DD..#..G.#',
       '#.C.#......#......#....#',
       '#...###.####..##..####.#',
-      '#..C......C......C.....#',
+      '#..C......C...........#',
       '#....####....####...C..#',
       '#.C..#..C.........#....#',
-      '#....#.......#..C.#..C.#',
+      '#....#..........C.#..C.#',
       '#....#..CC...#....#....#',
       '#.C..####.#######.####.#',
       '#.........#......#.....#',
@@ -150,7 +150,7 @@ function loadLevel(i) {
   guards = L.guards.map(g => ({
     path: g.path.map(p => ({ x: p[0] * TILE + 20, y: p[1] * TILE + 20 })),
     wp: 1, x: g.path[0][0] * TILE + 20, y: g.path[0][1] * TILE + 20,
-    angle: 0, speed: g.speed * TILE, wait: 0, suspicion: 0, state: 'patrol',
+    angle: 0, speed: g.speed * TILE, wait: 0, suspicion: 0, state: 'patrol', r: 11, route: [], routeKey: '',
     lastSeen: null, scanT: 0,
   }));
   cameras = L.cameras.map(c => ({ x: c.x * TILE + 20, y: c.y * TILE + 20, base: c.base, sweep: c.sweep, speed: c.speed, angle: c.base, suspicion: 0 }));
@@ -200,6 +200,48 @@ function distSeg(px, py, x1, y1, x2, y2) {
   t = Math.max(0, Math.min(1, t));
   const cx = x1 + t * dx, cy = y1 + t * dy;
   return Math.hypot(px - cx, py - cy);
+}
+
+
+// BFS route over floor tiles so guards never walk through walls/crates
+function tileFree(x, y) { return x >= 0 && y >= 0 && x < COLS && y < ROWS && !'#CD'.includes(grid[y][x]); }
+function findRoute(sx, sy, tx, ty) {
+  if (!tileFree(tx, ty)) { // snap to nearest free tile
+    let best = null, bd = 1e9;
+    for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) if (tileFree(x, y)) {
+      const d = (x - tx) ** 2 + (y - ty) ** 2; if (d < bd) { bd = d; best = [x, y]; }
+    }
+    [tx, ty] = best;
+  }
+  const key = (x, y) => y * COLS + x, prev = new Map(), q = [[sx, sy]];
+  prev.set(key(sx, sy), null);
+  while (q.length) {
+    const [x, y] = q.shift();
+    if (x === tx && y === ty) break;
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (tileFree(nx, ny) && !prev.has(key(nx, ny))) { prev.set(key(nx, ny), [x, y]); q.push([nx, ny]); }
+    }
+  }
+  if (!prev.has(key(tx, ty))) return [];
+  const route = []; let cur = [tx, ty];
+  while (cur && !(cur[0] === sx && cur[1] === sy)) { route.unshift({ x: cur[0] * TILE + 20, y: cur[1] * TILE + 20 }); cur = prev.get(key(cur[0], cur[1])); }
+  return route;
+}
+function moveGuard(g, tx, ty, dt, speed) {
+  const key = Math.floor(tx / TILE) + ',' + Math.floor(ty / TILE);
+  if (g.routeKey !== key || !g.route.length) {
+    g.route = findRoute(Math.floor(g.x / TILE), Math.floor(g.y / TILE), Math.floor(tx / TILE), Math.floor(ty / TILE));
+    g.routeKey = key;
+  }
+  const t = g.route[0] || { x: tx, y: ty };
+  const dx = t.x - g.x, dy = t.y - g.y, d = Math.hypot(dx, dy);
+  if (d < 5) { g.route.shift(); return Math.hypot(tx - g.x, ty - g.y); }
+  const target = Math.atan2(dy, dx);
+  g.angle += Math.max(-3.2 * dt, Math.min(3.2 * dt, angleDiff(target, g.angle)));
+  g.x += dx / d * speed * dt; g.y += dy / d * speed * dt;
+  collide(g);
+  return Math.hypot(tx - g.x, ty - g.y);
 }
 
 // ---------- update ----------
@@ -267,22 +309,16 @@ function update(dt) {
     if (g.suspicion > 0.45 && g.lastSeen) {
       // investigate
       const dx = g.lastSeen.x - g.x, dy = g.lastSeen.y - g.y, d = Math.hypot(dx, dy);
-      g.angle = Math.atan2(dy, dx);
-      if (d > 26) { g.x += dx / d * g.speed * 1.25 * dt; g.y += dy / d * g.speed * 1.25 * dt; collide({ x: g.x, y: g.y, r: 11, set x(v) { g.x = v; }, set y(v) { g.y = v; } }); }
+      if (d > 26) moveGuard(g, g.lastSeen.x, g.lastSeen.y, dt, g.speed * 1.25);
       else { g.scanT += dt; g.angle += Math.sin(g.scanT * 2.2) * dt * 1.6; if (g.suspicion < 0.2) g.lastSeen = null; }
     } else if (g.wait > 0) {
       g.wait -= dt;
       g.angle += Math.sin(timeInLevel * 0.9 + g.x) * dt * 0.7;
     } else {
       const t = g.path[g.wp];
-      const dx = t.x - g.x, dy = t.y - g.y, d = Math.hypot(dx, dy);
-      if (d < 6) { g.wp = (g.wp + 1) % g.path.length; g.wait = 0.9; }
-      else {
-        const target = Math.atan2(dy, dx);
-        g.angle += Math.max(-2.6 * dt, Math.min(2.6 * dt, angleDiff(target, g.angle)));
-        g.x += Math.cos(g.angle) * g.speed * dt;
-        g.y += Math.sin(g.angle) * g.speed * dt;
-      }
+      const d = Math.hypot(t.x - g.x, t.y - g.y);
+      if (d < 14) { g.wp = (g.wp + 1) % g.path.length; g.wait = 0.9; g.route = []; g.routeKey = ''; }
+      else moveGuard(g, t.x, t.y, dt, g.speed);
     }
     if (Math.hypot(g.x - player.x, g.y - player.y) < 24) return caught('A guard grabbed you.');
   }
